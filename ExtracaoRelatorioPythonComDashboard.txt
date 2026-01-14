@@ -1,0 +1,182 @@
+import pandas as pd
+import os
+import shutil
+import tkinter as tk
+from tkinter import filedialog
+
+print("--- GERADOR DE DASHBOARD ---")
+
+# SELEÇÃO DO ARQUIVO
+root = tk.Tk()
+root.withdraw()
+print("Selecione o arquivo CSV/Excel na janela...")
+caminho_arquivo = filedialog.askopenfilename()
+
+if not caminho_arquivo:
+    print("Cancelado.")
+    exit()
+
+print(f"📂 Processando: {caminho_arquivo}")
+
+try:
+    # TRATAMENTO DO ARQUIVO (Lógica do 'Falso CSV')
+    caminho_temp = caminho_arquivo + ".temp.xlsx"
+    shutil.copyfile(caminho_arquivo, caminho_temp)
+    
+    # Lê sem cabeçalho para achar a linha certa
+    df_raw = pd.read_excel(caminho_temp, header=None, engine='openpyxl')
+    os.remove(caminho_temp)
+
+    # Localiza cabeçalho
+    header_idx = -1
+    for i, row in df_raw.iterrows():
+        linha_str = str(row.values)
+        if "Assunto" in linha_str and "Identificação" in linha_str:
+            header_idx = i
+            break
+            
+    if header_idx == -1: raise Exception("Cabeçalho não encontrado.")
+
+    # Reconstrói DataFrame
+    novos_headers = df_raw.iloc[header_idx]
+    df = df_raw[header_idx + 1:].copy()
+    df.columns = novos_headers
+    df.reset_index(drop=True, inplace=True)
+    df.columns = df.columns.astype(str).str.strip()
+
+    # CLASSIFICAÇÃO INTELIGENTE
+    def classificar_macro(assunto):
+        s = str(assunto).lower()
+        if "zabbix server" in s: return "Infraestrutura & Redes" 
+        if "zbx database" in s: return "Banco de Dados (DBA)"
+        return "Solicitações Gerais"
+
+    def classificar_detalhe(row):
+        assunto = str(row['Assunto']).lower()
+        macro = row['Categoria']
+        
+        if "Banco" in macro:
+            if "job" in assunto and "failed" in assunto: return "Falha de Job SQL"
+            if "log usage" in assunto: return "Log File Full"
+            if "space is" in assunto or "disk" in assunto: return "Disco/Storage Cheio"
+            if "alwayson" in assunto or "replica" in assunto: return "AlwaysOn Availability Group"
+            if "cpu" in assunto: return "High CPU (SQL)"
+            return "Outros - Banco"
+        elif "Infra" in macro:
+            if "cpu" in assunto: return "High CPU (OS)"
+            if "ping" in assunto or "unavailable" in assunto or "link" in assunto: return "Conectividade/Rede"
+            if "service" in assunto: return "Serviço Windows Parado"
+            if "nobreak" in assunto or "battery" in assunto: return "Energia/Nobreak"
+            return "Outros - Infra"
+        else:
+            if "script" in assunto: return "Script em Produção"
+            if "restore" in assunto: return "Restore de Base"
+            if "acesso" in assunto: return "Gestão de Acessos"
+            return "Sustentação/N1"
+
+    df['Categoria'] = df['Assunto'].apply(classificar_macro)
+    df['Motivo_Detalhado'] = df.apply(classificar_detalhe, axis=1)
+
+    # PREPARAÇÃO PARA O DASHBOARD
+    # Tabela 1: Visão Macro
+    resumo_macro = df['Categoria'].value_counts().reset_index()
+    resumo_macro.columns = ['Categoria', 'Chamados']
+    
+    # Tabela 2: Top 10 Detalhes
+    resumo_detalhe = df.groupby('Motivo_Detalhado').size().reset_index(name='Chamados')
+    resumo_detalhe = resumo_detalhe.sort_values(by='Chamados', ascending=False).head(10)
+
+    # 5. GERAÇÃO DO EXCEL VISUAL
+    pasta = os.path.dirname(caminho_arquivo)
+    saida = os.path.join(pasta, "Dashboard_Incidentes_DBA.xlsx")
+
+    # Cria o writer com a engine XlsxWriter
+    writer = pd.ExcelWriter(saida, engine='xlsxwriter')
+    workbook = writer.book
+
+    # --- FORMATOS ---
+    fmt_header = workbook.add_format({'bold': True, 'font_color': 'white', 'bg_color': '#1F4E78', 'border': 1})
+    fmt_cell = workbook.add_format({'border': 1})
+    fmt_perc = workbook.add_format({'num_format': '0.0%', 'border': 1})
+    fmt_title = workbook.add_format({'bold': True, 'font_size': 16, 'font_color': '#1F4E78'})
+
+    # --- ABA DASHBOARD ---
+    ws_dash = workbook.add_worksheet("Dashboard Executivo")
+    writer.sheets["Dashboard Executivo"] = ws_dash
+    
+    # Esconde linhas de grade para visual limpo
+    ws_dash.hide_gridlines(2) 
+
+    # Título
+    ws_dash.write('B2', f"Relatório de Incidentes e Solicitações - Total: {len(df)}", fmt_title)
+
+    # Escreve Tabela Macro
+    ws_dash.write('B5', "Distribuição por Área", fmt_header)
+    ws_dash.write('C5', "Qtd", fmt_header)
+    
+    row = 5
+    for i, linha in resumo_macro.iterrows():
+        ws_dash.write(row, 1, linha['Categoria'], fmt_cell)
+        ws_dash.write(row, 2, linha['Chamados'], fmt_cell)
+        row += 1
+
+    # Gráfico de Rosca - Macro
+    chart_donut = workbook.add_chart({'type': 'doughnut'})
+    chart_donut.add_series({
+        'name': 'Distribuição',
+        'categories': ['Dashboard Executivo', 5, 1, row-1, 1], # Coluna B
+        'values':     ['Dashboard Executivo', 5, 2, row-1, 2], # Coluna C
+        'data_labels': {'percentage': True, 'bold': True},
+    })
+    chart_donut.set_title({'name': 'Share de Demandas'})
+    chart_donut.set_style(10)
+    ws_dash.insert_chart('E5', chart_donut)
+
+    # Escreve Tabela Top 10 Detalhes
+    start_row_det = 22
+    ws_dash.write(f'B{start_row_det}', "Top 10 Tipos de Incidente", fmt_header)
+    ws_dash.write(f'C{start_row_det}', "Qtd", fmt_header)
+    
+    row = start_row_det
+    for i, linha in resumo_detalhe.iterrows():
+        ws_dash.write(row, 1, linha['Motivo_Detalhado'], fmt_cell)
+        ws_dash.write(row, 2, linha['Chamados'], fmt_cell)
+        row += 1
+
+    # Gráfico de Barras - Detalhes
+    chart_bar = workbook.add_chart({'type': 'bar'})
+    chart_bar.add_series({
+        'name': 'Incidentes',
+        'categories': ['Dashboard Executivo', start_row_det, 1, row-1, 1],
+        'values':     ['Dashboard Executivo', start_row_det, 2, row-1, 2],
+        'fill':       {'color': '#2F75B5'},
+    })
+    chart_bar.set_title({'name': 'Top 10 Ofensores'})
+    chart_bar.set_legend({'none': True}) # Remove legenda pois já tem label
+    ws_dash.insert_chart('E22', chart_bar, {'x_scale': 1.5, 'y_scale': 1.5}) # Gráfico maior
+
+    # --- SALVA DADOS BRUTOS NAS OUTRAS ABAS ---
+    cols_export = ['Identificação da solicitação', 'Assunto', 'Data de criação', 'Técnico', 'Motivo_Detalhado']
+    cols_validas = [c for c in cols_export if c in df.columns]
+
+    for cat in df['Categoria'].unique():
+        nome_aba = cat[:30].replace("/", "-")
+        df_cat = df[df['Categoria'] == cat][cols_validas]
+        df_cat.to_excel(writer, sheet_name=nome_aba, index=False)
+        
+        # Formata como Tabela do Excel nas abas de dados
+        worksheet = writer.sheets[nome_aba]
+        (max_row, max_col) = df_cat.shape
+        options = {'columns': [{'header': col} for col in df_cat.columns]}
+        worksheet.add_table(0, 0, max_row, max_col - 1, options)
+        worksheet.set_column(0, max_col - 1, 20) # Ajusta largura
+
+    writer.close()
+
+    print(f"\n✅ DASHBOARD GERADO COM SUCESSO!\nArquivo: {saida}")
+    print("Abra o Excel e confira a primeira aba 'Dashboard'.")
+
+except Exception as e:
+    print(f"\n❌ Erro: {e}")
+    if 'caminho_temp' in locals() and os.path.exists(caminho_temp):
+        os.remove(caminho_temp)
